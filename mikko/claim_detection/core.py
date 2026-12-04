@@ -17,6 +17,7 @@ class Segment:
     start: float
     end: float
     text: str
+    context_text: str = ""
 
     def __post_init__(self):
         for key in ("segment_id", "video_id", "text"):
@@ -25,6 +26,8 @@ class Segment:
                 raise ValueError(f"{key} must be a nonempty string")
         if len(self.text) > 12000:
             raise ValueError("segment text exceeds 12000 characters; split upstream")
+        if not isinstance(self.context_text, str) or len(self.context_text) > 12000:
+            raise ValueError("context_text must be text of at most 12000 characters")
         for value in (self.start, self.end):
             if type(value) not in (float, int) or not math.isfinite(value):
                 raise ValueError("timestamps must be finite numbers in seconds")
@@ -33,7 +36,7 @@ class Segment:
 
     @classmethod
     def from_dict(cls, row):
-        return cls(**{key: row[key] for key in cls.__dataclass_fields__})
+        return cls(**{key: row[key] for key in cls.__dataclass_fields__ if key in row})
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,7 @@ class SegmentInput(BaseModel):
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     text: str = Field(min_length=1, max_length=12000)
+    context_text: str = Field(default="", max_length=12000)
 
 
 class DetectRequest(BaseModel):

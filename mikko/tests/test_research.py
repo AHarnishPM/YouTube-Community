@@ -30,8 +30,8 @@ class ResearchTests(unittest.TestCase):
             path = Path(tmp)
             write_jsonl(path / "predictions.jsonl", predictions)
             (path / "metrics.json").write_text(json.dumps(report))
-            result = sweep(path)
-            self.assertEqual(len(result["thresholds"]), 21)
+            result = sweep(path, objective="f1")
+            self.assertEqual({r["threshold"] for r in result["thresholds"]}, {0.0, 1.0, *[r["confidence"] for r in predictions]})
             self.assertEqual(result["selected"]["threshold"], 0.95)
             self.assertAlmostEqual(result["selected"]["f1"], 2/3)
             report["run"]["split"] = "test"
@@ -43,3 +43,22 @@ class ResearchTests(unittest.TestCase):
             detector = OllamaDetector(transport=lambda *args: response)
             with self.assertRaises(InferenceError):
                 detector.score(Segment("s", "v", 0, 1, "hello"))
+
+    def test_precision_and_fhalf_selection(self):
+        predictions, report = evaluate(self.rows, RuleDetector(), "dev", 0.5)
+        # Threshold .4: 2 TP/1 FP; .9: 1 TP/0 FP. F1 favors recall;
+        # precision and F0.5 prefer the high-precision candidate.
+        for row, score, gold in zip(predictions, [.9, .4, .4, .1], [True, True, False, False]):
+            row.update(confidence=score, gold=gold)
+        report["run"] = {"split": "dev"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            write_jsonl(path / "predictions.jsonl", predictions)
+            (path / "metrics.json").write_text(json.dumps(report))
+            self.assertEqual(sweep(path, "f1")["selected"]["threshold"], .4)
+            self.assertEqual(sweep(path, "precision")["selected"]["threshold"], .9)
+            self.assertEqual(sweep(path, "f0.5")["selected"]["threshold"], .9)
+            self.assertEqual(sweep(path, "precision", .6)["selected"]["threshold"], .4)
+            for row in predictions: row["gold"] = False
+            write_jsonl(path / "predictions.jsonl", predictions)
+            with self.assertRaises(ValueError): sweep(path, "precision", .1)

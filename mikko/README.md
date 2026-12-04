@@ -58,14 +58,15 @@ fail explicitly rather than inventing times. No Firebase credentials or writes
 are needed. This adapter accepts a supplied/exported object; it is not yet wired
 to an automatic Firebase-triggered classification job.
 
-Each proposed local ID includes the video, language, original line index and a hash
-of the line's content/timing. Re-fetch time does not change it. Retain the adapter's
+Each ID retains exactly `{video}:line-v1:{index}:{hash}`. The existing hash
+includes video, language, original line index, content and timing. Re-fetch time does not change it. Retain the adapter's
 `source_line_index` mapping to join predictions back to Firebase. Agree shared IDs
 with retrieval before integration; the working database currently has no line IDs.
 The existing API accepts canonical segments in batches of up to 32 after conversion.
 
-Subtitle lines may be fragments, so a later contextual variant can supply neighboring
-lines while labeling only the target. Do not silently merge targets or evaluate
+The Firebase preparation command now adds neighboring `context_text` (one line
+before and after by default; `--context-radius 0` disables it), while labeling only
+the unchanged target. Ollama uses this context; the rule baseline stays target-only. Do not silently merge targets or evaluate
 window labels as though they were line labels. The optional caption-window importer
 and OCW window pilot below are a separate experiment; their granularity differs from
 the Firebase line task and they must be reviewed before reuse as gold data.
@@ -179,9 +180,11 @@ python3 -m claim_detection.research sweep experiments/runs/rules-demo --output e
 ```
 
 The audit reports split sizes, label counts, categories and duplicate text across
-splits. Threshold selection refuses test runs and chooses maximum development F1,
-breaking ties by precision and then higher threshold. Fix that objective before real
-experiments. These commands do not establish label quality or real-world accuracy.
+splits. Threshold selection refuses test runs and defaults to maximum development F0.5.
+Choose `--objective precision`, `f0.5`, or `f1`, optionally with `--min-recall 0.2`.
+It evaluates all distinct observed scores plus 0 and 1, excludes candidates with no
+predicted positives, and breaks ties by precision, recall, then higher threshold.
+Fix the objective and recall floor before real experiments. These commands do not establish label quality or real-world accuracy.
 Older runs missing per-prediction split metadata must be regenerated under a new name.
 
 ## Backend integration
@@ -200,7 +203,7 @@ for Aaron and Kenza; regenerate it from `app.openapi()` after changing API model
 `requirements-lock.txt` records the versions tested on Python 3.13/macOS. To reproduce
 that environment, install `-r requirements-lock.txt` before installing the editable
 package. Run `.venv/bin/python -m unittest discover -s tests -v` to include API tests.
-All 35 tests passed at the latest verification. Unit tests mock Ollama responses.
+Run the full test suite to verify the current checkout. Unit tests mock Ollama responses.
 A separate live smoke test completed four synthetic examples with the installed
 Llama 3.1 8B Q4_0 model. Its local run outputs are excluded from Git.
 This confirms local inference works, not real-data accuracy. The proposal's Llama 3.2
@@ -215,7 +218,82 @@ preserves the input fields and includes `is_context_worthy`, `confidence`, `reas
 `detector`, `threshold`. `confidence` always means positive-class score, even for a
 negative result, and is not calibrated. Invalid inputs return 422; invalid/unavailable
 Ollama returns 503. Batches are all-or-nothing with a maximum of 32 segments. For long
-videos use small batches or a background job owned by the platform.
+videos use the batch runner below; automatic platform jobs remain teammate-owned.
+
+## One-command Firebase runner and Kenza integration
+
+From `mikko/`, no server or extra packages are needed for the rule baseline:
+
+```bash
+python3 -m claim_detection.batch data/examples/firebase-transcript.json --output experiments/firebase-predictions.jsonl
+# Real /videos/{videoId}/transcript export (the object containing lines):
+python3 -m claim_detection.batch /path/to/transcript.json --video-id VIDEO_ID --detector ollama --model llama3.2:3b --output experiments/video-predictions.jsonl
+# Or use the existing API (model configured by OLLAMA_MODEL on the server):
+python3 -m claim_detection.batch /path/to/transcript.json --video-id VIDEO_ID --api-url http://127.0.0.1:8000 --detector ollama --output experiments/video-api-predictions.jsonl
+```
+
+Input is the transcript object, not a full Firebase database dump. There are no
+Firebase credentials, database writes, or changes to the extension. `--batch-size`
+defaults to 32 and accepts 1–32. The local mode calls the same detector directly;
+API mode sends chunks to `/v1/claims/detect`. Context is computed across the full
+transcript before chunking; grouping happens after all predictions return. Output
+order is input order, with exactly one JSONL row per original line.
+
+Each row retains `segment_id`, `video_id`, `start`, `end`, `text`,
+`source_line_index`, language and source metadata, and adds:
+
+- `context_text`: up to `--context-radius` neighbors on either side (default 1),
+  joined with newlines, excluding the target. Target text, times and ID never change.
+  Context over 12,000 characters fails explicitly; reduce the radius if needed.
+- `is_context_worthy`, `confidence`, `reason`, `detector`, `threshold`: existing
+  detector results. Confidence remains an uncalibrated positive-class score.
+- `claim_group_id`: null for negative lines. Positive continuation groups use the
+  first line's segment ID plus `:claim-v1`. Adjacent positive lines join only when
+  the previous text lacks terminal `.`, `!`, or `?` and the gap is at most
+  `--group-max-gap` seconds (default 3). A negative line breaks the group.
+
+Kenza should filter positives, collect rows with the same non-null group ID in
+`source_line_index` order, and join their `text` for a retrieval query. Keep the
+original segment IDs to attach notes back to the video; context is supporting text,
+not another target. Group IDs are deterministic for a fixed transcript and detector
+configuration, but may change when predictions or thresholds change. Grouping is a
+sentence-continuation heuristic: unpunctuated separate claims can merge, and claims
+across negative lines split. Validate these cases on real subtitles before treating
+groups as semantic ground truth. The stateless API returns context but does not
+assign groups within individual requests; the runner owns cross-batch grouping.
+
+`--threshold` defaults to the existing 0.5 until real development data supports a
+replacement. Existing output paths are refused. Invalid input or failed/malformed
+API/model responses abort before output creation, including failures in later
+batches; retries are explicit. API calls allow 90 seconds per line plus overhead.
+The whole transcript and predictions are held in memory, appropriate for individual
+video exports. Use a new output filename after changing configuration.
+
+## Completing the real-line evaluation
+
+No manually labeled real transcript lines are committed; the old 60-window OCW
+pilot is not this line-level evaluation. Prepare real Firebase exports using
+`claim_detection.firebase`, then use the existing blind `annotate label` and
+`annotate export` commands above. Context is displayed separately from the target.
+Do not annotate model predictions as human ground truth.
+
+Collect at least 100 manually reviewed real **lines** across multiple videos;
+record source provenance and annotation guidelines, resolve unsure labels, and
+split by video before tuning. Keep enough separately held-out lines for meaningful
+test evaluation; 100 total is a minimum dataset target, not 100 test examples.
+Evaluate the baseline and Ollama on the same development data, then select:
+
+```bash
+python3 -m claim_detection.research sweep experiments/runs/llama-dev-v1 --objective f0.5 --output experiments/llama-threshold.json
+# Alternative predeclared objective:
+python3 -m claim_detection.research sweep experiments/runs/llama-dev-v1 --objective precision --min-recall 0.2 --output experiments/llama-precision-threshold.json
+```
+
+Pass the reported `selected.threshold` explicitly to both the batch runner and the
+held-out evaluation command. Metrics now include F0.5 alongside P/R/F1 and the
+confusion matrix. Report sample counts and inspect false positives. These commands
+provide the evaluation workflow; no threshold is claimed optimized on real data
+until the human-labeled development run and separate test evaluation are completed.
 
 ## Structure
 
@@ -223,6 +301,7 @@ videos use small batches or a background job owned by the platform.
 claim_detection/
   core.py          validated segment and detector interfaces
   firebase.py      existing Firebase subtitle exports to per-line detector targets
+  batch.py         Firebase-to-JSONL runner, API chunking, context and claim groups
   prepare.py       caption exports to stable transcript windows
   corpus.py        attributed MIT OCW caption importer and pilot sampler
   annotate.py      blind, resumable human-labeling journal and export

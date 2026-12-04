@@ -13,3 +13,7 @@ The course explicitly allows AI programming assistance with disclosure, but requ
 human-written submitted reports and other non-code work. Write the annotation protocol,
 research interpretation and submission prose yourself. Synthetic labels here exist
 solely to exercise software; they are not human annotations or a study dataset.
+
+On November 30, 2026, Codex added the Firebase batch runner, neighboring context,
+heuristic claim groups, precision/F0.5 threshold selection, tests and integration
+documentation. No human annotations or real-data evaluation results were generated.

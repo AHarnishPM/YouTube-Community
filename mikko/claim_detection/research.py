@@ -47,7 +47,10 @@ def audit(rows):
             "note": "Boolean labels are format-valid, not proof of human review."}
 
 
-def sweep(run_directory):
+def sweep(run_directory, objective="f0.5", min_recall=0.0):
+    if objective not in ("f1", "f0.5", "precision"):
+        raise ValueError("unknown threshold objective")
+    min_recall = probability(min_recall)
     directory = Path(run_directory)
     report = json.loads((directory / "metrics.json").read_text())
     if report["run"]["split"] != "dev":
@@ -57,13 +60,17 @@ def sweep(run_directory):
         raise ValueError("prediction rows must explicitly identify the dev split; regenerate old runs")
     gold = [r["gold"] for r in predictions]
     scores = [probability(r["confidence"]) for r in predictions]
-    table = [{"threshold": i/20, **metrics(gold, [s >= i/20 for s in scores])}
-             for i in range(21)]
-    # Predeclared tie-breaker: F1, then precision, then higher threshold.
-    selected = max(table, key=lambda row: (row["f1"], row["precision"], row["threshold"]))
+    candidates = sorted({0.0, 1.0, *scores})
+    table = [{"threshold": t, **metrics(gold, [s >= t for s in scores])}
+             for t in candidates]
+    candidates = [row for row in table if row["tp"]+row["fp"] > 0 and row["recall"] >= min_recall]
+    if not candidates:
+        raise ValueError("no threshold predicts positives and meets minimum recall")
+    selected = max(candidates, key=lambda row: (row[objective], row["precision"], row["recall"], row["threshold"]))
     return {"source_run": report["run"],
             "predictions_sha256": digest((directory / "predictions.jsonl").read_bytes()),
-            "selection_rule": "max dev F1; ties: precision, then higher threshold",
+            "objective": objective, "min_recall": min_recall,
+            "selection_rule": f"max dev {objective}; ties: precision, recall, higher threshold; requires predicted positives",
             "selected": selected, "thresholds": table,
             "note": "Exploratory development selection; not held-out performance."}
 
@@ -73,11 +80,13 @@ def main():
     parser.add_argument("command", choices=["audit", "sweep"])
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--objective", choices=["precision", "f0.5", "f1"], default="f0.5")
+    parser.add_argument("--min-recall", type=float, default=0.0)
     args = parser.parse_args()
     try:
         if args.output.exists():
             raise ValueError("choose a new output path; existing results are preserved")
-        result = audit(read_rows(args.input)) if args.command == "audit" else sweep(args.input)
+        result = audit(read_rows(args.input)) if args.command == "audit" else sweep(args.input, args.objective, args.min_recall)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("x") as stream:
             json.dump(result, stream, indent=2, allow_nan=False)

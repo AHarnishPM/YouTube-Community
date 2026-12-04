@@ -74,6 +74,12 @@
             "minLength": 1,
             "title": "Text"
           },
+          "context_text": {
+            "type": "string",
+            "maxLength": 12000,
+            "title": "Context Text",
+            "default": ""
+          },
           "is_context_worthy": {
             "type": "boolean",
             "title": "Is Context Worthy"
@@ -209,6 +215,12 @@
             "maxLength": 12000,
             "minLength": 1,
             "title": "Text"
+          },
+          "context_text": {
+            "type": "string",
+            "maxLength": 12000,
+            "title": "Context Text",
+            "default": ""
           }
         },
         "additionalProperties": false,

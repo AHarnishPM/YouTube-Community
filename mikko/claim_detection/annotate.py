@@ -48,7 +48,9 @@ def label(rows, path, dataset_hash, annotator, guidelines_hash, ask=input, show=
         if row["segment_id"] in records:
             continue
         show(f"\n{index+1}/{len(rows)} | {row['video_id']} | {row['start']:.1f}–{row['end']:.1f}s")
-        show(row["text"])
+        if row.get("context_text"):
+            show("Neighboring context:\n" + row["context_text"])
+        show("Target: " + row["text"])
         while True:
             answer = ask("Context-worthy? [y]es / [n]o / [u]nsure / [q]uit: ").strip().lower()
             if answer in ("y", "n", "u", "q"):

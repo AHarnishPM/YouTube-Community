@@ -58,11 +58,14 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("--video-id")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--context-radius", type=int, default=1)
     args = parser.parse_args()
     try:
         if args.output.exists():
             raise ValueError("output already exists; choose a new export version")
         rows = convert(json.loads(args.input.read_text()), args.video_id)
+        from .batch import add_context
+        rows = add_context(rows, args.context_radius)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         write_jsonl(args.output, rows)
         print(f"Wrote {len(rows)} subtitle targets, preserving input line boundaries.")

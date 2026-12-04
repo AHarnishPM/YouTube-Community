@@ -38,3 +38,22 @@ class ApiTests(unittest.TestCase):
             factory.return_value.score.side_effect = InferenceError("bad json")
             response = self.client.post("/v1/claims/detect", json={"segments":[self.row], "detector":"ollama"})
         self.assertEqual(response.status_code, 503)
+
+    def test_context_and_batch_limit(self):
+        row = {**self.row, "context_text": "Earlier research context"}
+        response = self.client.post("/v1/claims/detect", json={"segments": [row]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["predictions"][0]["context_text"], row["context_text"])
+        rows = [{**row, "segment_id": str(i)} for i in range(33)]
+        self.assertEqual(self.client.post("/v1/claims/detect", json={"segments": rows}).status_code, 422)
+
+    def test_runner_against_real_router(self):
+        from claim_detection.batch import predict_export
+        from test_batch import transcript
+        def transport(url, body, timeout):
+            response = self.client.post("/v1/claims/detect", json=body)
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+        result = predict_export(transcript(), api_url="http://testserver", transport=transport)
+        self.assertEqual(len(result), 65)
+        self.assertEqual(result[31]["claim_group_id"], result[32]["claim_group_id"])

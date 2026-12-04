@@ -71,6 +71,7 @@ def metrics(gold, predicted):
     recall = tp/(tp+fn) if tp+fn else 0.0
     return {"n": len(gold), "positive_support": sum(gold), "tp": tp, "fp": fp,
             "fn": fn, "tn": tn, "precision": precision, "recall": recall,
+            "f0.5": 1.25*tp/(1.25*tp+fp+0.25*fn) if tp+fp+fn else 0.0,
             "f1": 2*precision*recall/(precision+recall) if precision+recall else 0.0}
 
 
