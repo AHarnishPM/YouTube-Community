@@ -76,6 +76,14 @@
     }, delay);
   }
 
+  // Community notes don't change while a video is open, so they're loaded once.
+  async function loadNotes(videoId) {
+    const { notes } = await callBackground("getNotes", { videoId });
+    if (videoId !== lastVideoId) return;
+    setOverlayNotes(notes);
+    console.log(`[YouTube Community] ${notes.length} community note${notes.length === 1 ? "" : "s"} for ${videoId}`);
+  }
+
   // Reads the transcript and chapters in this browser and sends them to the server to share.
   async function refreshContent(videoId, video) {
     const needTranscript = isStale(video.transcriptFetchedAt);
@@ -120,7 +128,9 @@
     lastVideoId = videoId;
     clearTimeout(commentsCheckTimer);
     setOverlayComments([]);
+    setOverlayNotes([]);
     setOverlayStatus(null);
+    attempt("community notes", videoId, () => loadNotes(videoId));
 
     try {
       const video = await loadComments(videoId);
@@ -144,6 +154,7 @@
       lastVideoId = null;
       clearTimeout(commentsCheckTimer);
       setOverlayComments([]);
+      setOverlayNotes([]);
       setOverlayStatus(null);
     }
   });

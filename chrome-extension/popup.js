@@ -35,6 +35,7 @@ chrome.storage.sync.get(DEFAULT_SETTINGS, (settings) => {
   showPosition(settings.position);
   showTiming(-settings.leadSeconds, settings.lingerSeconds);
   document.getElementById("overlay-enabled").checked = settings.overlayEnabled;
+  notesBox.checked = settings.notesEnabled;
   zeroLikesBox.checked = settings.showZeroLikes;
 });
 
@@ -96,6 +97,8 @@ for (const button of positionButtons) {
 
 const enabledBox = document.getElementById("overlay-enabled");
 const zeroLikesBox = document.getElementById("show-zero-likes");
+const notesBox = document.getElementById("notes-enabled");
+notesBox.addEventListener("change", () => chrome.storage.sync.set({ notesEnabled: notesBox.checked }));
 zeroLikesBox.addEventListener("change", () => chrome.storage.sync.set({ showZeroLikes: zeroLikesBox.checked }));
 enabledBox.addEventListener("change", () => chrome.storage.sync.set({ overlayEnabled: enabledBox.checked }));
 

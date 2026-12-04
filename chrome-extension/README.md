@@ -36,7 +36,7 @@ Needs a free [Cloudflare account](https://dash.cloudflare.com/sign-up) and Node 
    npx wrangler login
    npx wrangler secret put YOUTUBE_API_KEY            # paste the new key
    npx wrangler secret put FIREBASE_SERVICE_ACCOUNT < path/to/service-account.json
-   npx wrangler secret put NOTES_TOKEN                # make up a long random password
+   npx wrangler secret put NOTES_TOKEN                # make up a long random password (for partners)
    npx wrangler deploy
    ```
 
@@ -75,7 +75,8 @@ videos/
       auto:         { fetchedAt, items: [{ title, start, duration }] }
       generated:    (reserved for chapters we generate)
     communityNotes:
-      {noteId}:     { text, start, duration, author, createdAt }
+      {noteId}:     { text, start, duration, author, sources: [{ title, url, revision_id }],
+                      createdAt, updatedAt }
 expiry/{videoId}:   when each kind of data above was last refreshed (used for cleanup)
 quota/{day}:        YouTube quota units used today
 ```
@@ -92,55 +93,93 @@ Only comments with a timestamp and some other text are saved (a comment that's j
 
 **Cleanup.** YouTube's API policies require stored data to be refreshed or deleted within 30 days. Once a day, the Worker deletes any transcript, chapters, or comments not refreshed in 29 days. Community notes and `chapters/generated` are never deleted.
 
-## Adding community notes
+## Community notes (for partners)
 
-A community note is text shown during part of a video: from `start` seconds for `duration` seconds.
+A community note is a fact-checking note shown during part of a video, from `start` seconds for `duration` seconds, with links to the sources it's based on. The extension loads a video's notes when it's opened and shows them in their own blue boxes, labelled "Community note", next to the comments. They have their own slots (up to 2 at once), so notes and comments at the same time don't replace each other, and their own switch in the popup. Blue bands above the progress bar show where they are.
 
-| Field      | Required | Type   | Meaning                                  |
-| ---------- | -------- | ------ | ---------------------------------------- |
-| `text`     | yes      | string | The note, 1–1000 characters              |
-| `start`    | yes      | number | When to start showing it, in seconds     |
-| `duration` | yes      | number | How long to show it, in seconds (> 0)    |
-| `author`   | no       | string | Who wrote it, up to 100 characters       |
+Partner endpoints need the header `Authorization: Bearer <NOTES_TOKEN>` (the token set on the Worker, shared privately). The scripts below send it for you; they need Node 18+ and are run from the `chrome-extension` folder.
 
-`createdAt` is added automatically. If any note is invalid, none are added.
+| Endpoint                               | Token | What it does                                              |
+| -------------------------------------- | ----- | --------------------------------------------------------- |
+| `GET /videos/{id}/notes`               | no    | The video's notes, earliest first (what the extension reads) |
+| `POST /videos/{id}/notes`              | yes   | Adds or replaces notes                                    |
+| `DELETE /videos/{id}/notes/{noteId}`   | yes   | Deletes one note                                          |
+| `GET /videos/{id}/transcript`          | yes   | The transcript the extension saved for the video          |
 
-**To push a set of notes**, put them in a JSON file, e.g. `notes.json`:
+### Note format
+
+| Field      | Required | Type   | Meaning                                                              |
+| ---------- | -------- | ------ | -------------------------------------------------------------------- |
+| `id`       | no       | string | Your own ID, 1–128 letters, digits, `_`, `-` or `:` (e.g. `{videoId}:{segmentId}`). Pushing a note with an ID that's already saved replaces that note. Without one, a random ID is made. |
+| `text`     | yes      | string | The note, 1–1000 characters                                          |
+| `start`    | yes      | number | When to start showing it, in seconds                                 |
+| `duration` | yes      | number | How long to show it, in seconds (> 0)                                |
+| `author`   | no       | string | Who wrote it, up to 100 characters (stored, not shown)               |
+| `sources`  | no       | list   | 1–5 sources, each `{ "title": string (≤ 300), "url": http(s) URL, "revision_id": whole number (optional) }`. Shown as links under the note. |
+
+`createdAt` is added automatically; a replaced note keeps its original `createdAt` and gets an `updatedAt`. If any note is invalid (or two share an ID), none are saved.
+
+### Pushing notes
+
+Put them in a JSON file, e.g. `notes.json`:
 
 ```json
 [
-  { "text": "This statistic is from 2019; the 2025 figure is much lower.", "start": 43, "duration": 8, "author": "Aaron" },
-  { "text": "The study mentioned here was later retracted.", "start": 125.5, "duration": 10, "author": "Aaron" }
+  {
+    "id": "dQw4w9WgXcQ:seg-012",
+    "text": "The Paris Agreement was adopted in 2015, not 2012.",
+    "start": 43,
+    "duration": 10,
+    "sources": [{ "title": "Paris Agreement", "url": "https://en.wikipedia.org/wiki/Paris_Agreement", "revision_id": 123 }]
+  }
 ]
 ```
-
-Then, from the `chrome-extension` folder (needs Node 18+ and the `NOTES_TOKEN` you set on the Worker, shared privately):
 
 ```sh
 NOTES_TOKEN=your-token node scripts/push-notes.mjs dQw4w9WgXcQ notes.json
 ```
 
-Each note gets its own unique ID, so running the script twice adds the notes twice. To fix or delete a note, edit it in the Firebase console under **Realtime Database → Data**.
+It prints `Added` or `Updated` for each note. With IDs on every note, pushing the same file again just updates them. (Notes without an ID are added again each time.)
+
+To pull a bad note:
+
+```sh
+NOTES_TOKEN=your-token node scripts/delete-note.mjs dQw4w9WgXcQ dQw4w9WgXcQ:seg-012
+```
+
+To read a video's notes: `curl <worker URL>/videos/dQw4w9WgXcQ/notes`, which returns
+`{ "notes": [{ "id", "text", "start", "duration", "author", "sources": [...] }] }`.
+
+### Getting transcripts
+
+The extension saves a video's transcript the first time someone opens it with the extension (and refreshes it at most daily; transcripts not refreshed in 29 days are deleted). To download one:
+
+```sh
+NOTES_TOKEN=your-token node scripts/get-transcript.mjs dQw4w9WgXcQ            # writes dQw4w9WgXcQ.transcript.json
+```
+
+The file is `{ videoId, languageCode, autoGenerated, fetchedAt, lines: [{ start, duration, text }] }`. A 404 means the video hasn't been opened with the extension yet, or has no transcript on YouTube (the message says which).
 
 ## What's included
 
 - `manifest.json`, `icons/` — extension definition and icons.
 - `welcome.html` / `welcome.js` — opens on install; the extension does nothing until the user accepts the privacy policy and YouTube's Terms of Service.
-- `popup.html` / `popup.js` — settings: show or hide comments, position (top or bottom; left, center, or right), when comments appear and disappear (one slider with two dots, from 5 seconds before the timestamp to 10 after), whether to show comments with 0 likes, size, and background darkness. Also links to the policies and a switch to turn the extension off.
+- `popup.html` / `popup.js` — settings: show or hide comments, show or hide community notes, position (top or bottom; left, center, or right), when comments appear and disappear (one slider with two dots, from 5 seconds before the timestamp to 10 after), whether to show comments with 0 likes, size, and background darkness. Also links to the policies and a switch to turn the extension off.
 - `settings.js` — the settings' default values, shared by the popup and the player.
 - `overlay.js` — everything drawn on the player:
   - timestamped comments with their like counts, from 2.5 seconds before their timestamp until 5.5–10.5 seconds after by default (adjustable in the popup; longer comments stay longer), up to 3 at once, most-liked first. Dragging a comment moves them anywhere on the player. A comment on screen isn't replaced until its time is up, so busy stretches don't flicker.
   - comments that list several times ("0:00 intro / 2:15 the drop") are split so each part shows at its own time.
   - hovering a comment keeps it on screen and shows all of it; clicking it pauses the video and opens the comment on YouTube in a new tab.
+  - community notes, in their own blue boxes with a "Community note" label and links to their sources, shown for exactly their `start`/`duration`, up to 2 at once alongside the comments. Dragging a note moves the overlay too.
   - a status line ("Loading comments…", "No timestamped comments on this video").
-  - markers above the progress bar showing where comments are (taller means more). Hovering near one previews its most-liked comments above YouTube's thumbnail preview.
+  - markers above the progress bar showing where comments are (taller means more), and blue bands where community notes are. Hovering near one previews its most-liked comments above YouTube's thumbnail preview.
   - a bubble button in the player controls, and the <kbd>B</kbd> key, to show or hide comments. Hidden in the miniplayer. The first time the extension runs after being turned on, a hint points it out.
-- `content.js` / `content.css` — runs on YouTube watch pages: loads comments, reads the transcript and chapters when they're due for a refresh (logging them to the page's DevTools console), and sends them to be saved.
+- `content.js` / `content.css` — runs on YouTube watch pages: loads comments and community notes, reads the transcript and chapters when they're due for a refresh (logging them to the page's DevTools console), and sends them to be saved.
 - `youtube.js` — reads YouTube's internal APIs: the video's length, its caption track, and its chapters.
 - `background.js` — relays requests from YouTube pages to the Worker.
 - `consent.js` — tracks whether the user has accepted the privacy policy.
 - `endpoints.js` — the Worker's URL.
-- `worker/` — the Cloudflare Worker: API, rate limits, daily cleanup, and the privacy policy page.
+- `worker/` — the Cloudflare Worker: API (including the partner endpoints), rate limits, daily cleanup, and the privacy policy page.
 - `database.rules.json` — blocks all direct database access; only the Worker's service account can read or write.
-- `scripts/push-notes.mjs` — pushes a JSON file of community notes for one video.
+- `scripts/push-notes.mjs`, `scripts/delete-note.mjs`, `scripts/get-transcript.mjs` — partner tools for community notes and transcripts (see above); `scripts/worker-api.mjs` is their shared helper.
 - `scripts/package.sh` — builds the zip for the Chrome Web Store.

@@ -2,7 +2,8 @@
 // in the extension, and it's the only thing that can read or write the database.
 import privacyPolicy from "./privacy.html";
 
-const VIDEO_PATH = /^\/videos\/([A-Za-z0-9_-]{11})(\/content|\/notes)?$/;
+// /videos/{videoId}, optionally followed by /content, /notes, /notes/{noteId}, or /transcript.
+const VIDEO_PATH = /^\/videos\/([A-Za-z0-9_-]{11})(?:\/(content|notes|transcript)(?:\/([^/]+))?)?$/;
 
 // How often comments are refreshed, by the video's age: new videos get comments quickly, so refresh them more.
 const COMMENTS_REFRESH_SCHEDULE = [
@@ -53,14 +54,28 @@ export default {
     try {
       const match = url.pathname.match(VIDEO_PATH);
       if (!match) throw new HttpError(404, "not found");
-      const [, videoId, action] = match;
+      const [, videoId, action, noteId] = match;
+      if (noteId !== undefined && action !== "notes") throw new HttpError(404, "not found");
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       if (!(await allowed(env.REQUEST_LIMITER, ip))) throw new HttpError(429, "too many requests, try again in a minute");
 
-      if (!action && request.method === "GET") return json(await getVideo(env, videoId, ip));
-      if (action === "/content" && request.method === "POST") return json(await saveContent(env, videoId, request));
-      if (action === "/notes" && request.method === "POST") return json(await addNotes(env, videoId, request));
-      throw new HttpError(405, "method not allowed");
+      const route = `${request.method} ${action ?? ""}${noteId === undefined ? "" : "/{noteId}"}`;
+      switch (route) {
+        case "GET ":
+          return json(await getVideo(env, videoId, ip));
+        case "POST content":
+          return json(await saveContent(env, videoId, request));
+        case "GET notes":
+          return json(await getNotes(env, videoId));
+        case "POST notes":
+          return json(await addNotes(env, videoId, request));
+        case "DELETE notes/{noteId}":
+          return json(await deleteNote(env, videoId, noteId, request));
+        case "GET transcript":
+          return json(await getTranscript(env, videoId, request));
+        default:
+          throw new HttpError(405, "method not allowed");
+      }
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message }, err.status);
       console.error(err);
@@ -430,37 +445,140 @@ async function saveContent(env, videoId, request) {
   return { saved: Object.keys(updates).filter((path) => path.startsWith("videos/")).length };
 }
 
-// ---------- POST /videos/{id}/notes ----------
+// ---------- Community notes: /videos/{id}/notes ----------
 
-async function addNotes(env, videoId, request) {
+// Partners send this as "Authorization: Bearer <NOTES_TOKEN>" to add or delete notes and to read transcripts.
+function requirePartnerToken(env, request) {
   const token = (request.headers.get("Authorization") ?? "").replace(/^Bearer /, "");
   const encoder = new TextEncoder();
   const [given, expected] = [encoder.encode(token), encoder.encode(env.NOTES_TOKEN ?? "")];
   if (!env.NOTES_TOKEN || given.length !== expected.length || !crypto.subtle.timingSafeEqual(given, expected)) {
     throw new HttpError(401, "wrong or missing NOTES_TOKEN");
   }
+}
+
+// Usable as a database key: Firebase keys can't contain . $ # [ ] /
+const NOTE_ID_PATTERN = /^[A-Za-z0-9_:-]{1,128}$/;
+const MAX_SOURCES = 5;
+
+function readNoteId(value) {
+  if (typeof value !== "string" || !NOTE_ID_PATTERN.test(value)) {
+    throw new HttpError(400, "invalid note id: use 1-128 letters, digits, _ - or :");
+  }
+  return value;
+}
+
+// Only http(s) links, since the extension shows them as clickable links.
+function readUrl(value) {
+  const text = readString(value, 2000);
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new HttpError(400, "invalid source url");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new HttpError(400, "source urls must be http or https");
+  return url.href;
+}
+
+function cleanSources(list) {
+  if (list === undefined) return undefined;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAX_SOURCES) {
+    throw new HttpError(400, `sources must be a list of 1-${MAX_SOURCES} sources`);
+  }
+  return list.map((source) => {
+    const cleaned = { title: readString(source?.title, 300), url: readUrl(source?.url) };
+    if (source.revision_id !== undefined) {
+      if (!Number.isSafeInteger(source.revision_id) || source.revision_id < 0) throw new HttpError(400, "invalid revision_id");
+      cleaned.revision_id = source.revision_id;
+    }
+    return cleaned;
+  });
+}
+
+// GET: the video's notes, earliest first. Public, since the extension shows them to everyone.
+async function getNotes(env, videoId) {
+  const stored = await db(env, "GET", `videos/${videoId}/communityNotes`);
+  const notes = Object.entries(stored ?? {})
+    .map(([id, note]) => {
+      const view = { id, text: note.text, start: note.start, duration: note.duration, sources: asList(note.sources) };
+      if (note.author) view.author = note.author;
+      return view;
+    })
+    .sort((a, b) => a.start - b.start);
+  return { notes };
+}
+
+// POST: adds a list of notes. A note with an id replaces the saved note with that id, so pushing the same file
+// again updates its notes instead of adding copies. A note without an id gets a random one. If any note is
+// invalid, none are saved.
+async function addNotes(env, videoId, request) {
+  requirePartnerToken(env, request);
 
   const notes = readArray(await readJson(request), 200).map((note) => {
     const cleaned = {
       text: readString(note?.text, 1000),
       start: readNumber(note?.start),
       duration: readNumber(note?.duration, { positive: true }),
-      createdAt: { ".sv": "timestamp" },
     };
     const author = readString(note.author, 100, { optional: true });
     if (author) cleaned.author = author;
-    return cleaned;
+    const sources = cleanSources(note.sources);
+    if (sources) cleaned.sources = sources;
+    const id = note.id === undefined ? crypto.randomUUID() : readNoteId(note.id);
+    return { id, note: cleaned };
   });
+  const ids = notes.map((n) => n.id);
+  if (new Set(ids).size !== ids.length) throw new HttpError(400, "the same note id appears twice");
+  if (notes.length === 0) return { ids: [], replaced: [] };
 
-  // Random keys mean partners pushing at the same time never overwrite each other.
+  // Replaced notes keep their original createdAt.
+  const existing = (await db(env, "GET", `videos/${videoId}/communityNotes`)) ?? {};
   const updates = {};
-  const ids = notes.map((note) => {
-    const id = crypto.randomUUID();
+  const replaced = [];
+  for (const { id, note } of notes) {
+    if (existing[id]) {
+      replaced.push(id);
+      note.createdAt = existing[id].createdAt ?? { ".sv": "timestamp" };
+      note.updatedAt = { ".sv": "timestamp" };
+    } else {
+      note.createdAt = { ".sv": "timestamp" };
+    }
     updates[`videos/${videoId}/communityNotes/${id}`] = note;
-    return id;
-  });
-  if (ids.length > 0) await updatePaths(env, updates);
-  return { ids };
+  }
+  await updatePaths(env, updates);
+  return { ids, replaced };
+}
+
+// DELETE /videos/{id}/notes/{noteId}
+async function deleteNote(env, videoId, encodedNoteId, request) {
+  requirePartnerToken(env, request);
+  let noteId;
+  try {
+    noteId = readNoteId(decodeURIComponent(encodedNoteId));
+  } catch (err) {
+    throw err instanceof HttpError ? err : new HttpError(400, "invalid note id");
+  }
+  const path = `videos/${videoId}/communityNotes/${noteId}`;
+  if ((await db(env, "GET", path, { query: { shallow: "true" } })) === null) throw new HttpError(404, "no note with that id");
+  await updatePaths(env, { [path]: null });
+  return { deleted: noteId };
+}
+
+// ---------- GET /videos/{id}/transcript ----------
+
+// The transcript the extension saved for this video, for partners building notes offline.
+async function getTranscript(env, videoId, request) {
+  requirePartnerToken(env, request);
+  const [transcript, fetchedAt] = await Promise.all([
+    db(env, "GET", `videos/${videoId}/transcript`),
+    db(env, "GET", `expiry/${videoId}/transcript`),
+  ]);
+  if (transcript) return { transcript: { ...transcript, lines: asList(transcript.lines) } };
+  throw new HttpError(
+    404,
+    fetchedAt ? "this video has no transcript on YouTube" : "no transcript saved yet: open the video with the extension first"
+  );
 }
 
 // ---------- Daily cleanup ----------

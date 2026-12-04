@@ -1,10 +1,12 @@
-// Everything drawn on the YouTube player: the comment overlay, a status line, markers above the progress bar,
-// and an on/off button in the player controls.
+// Everything drawn on the YouTube player: the comment overlay (with community notes), a status line, markers
+// above the progress bar, and an on/off button in the player controls.
 
 // How long comments stay on screen is a user setting (leadSeconds and lingerSeconds in settings.js).
 // Longer comments stay up to this many extra seconds, about 1 second per 40 characters.
 const OVERLAY_MAX_EXTRA_LINGER_SECONDS = 5;
 const OVERLAY_MAX_VISIBLE = 3;
+// Notes have their own slots, so they never push comments off screen or the other way round.
+const OVERLAY_MAX_NOTES = 2;
 const OVERLAY_FADE_MS = 300;
 const MARKER_BUCKETS = 150;
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -13,6 +15,8 @@ let settings = { ...DEFAULT_SETTINGS };
 let videoComments = [];
 // Comments to show after the likes filter, with list-style comments split into one entry per timestamp.
 let overlayEntries = [];
+// Community notes: { id, text, start, duration, sources: [{ title, url }] }, shown from start for duration seconds.
+let noteEntries = [];
 let statusTimer = null;
 // Marker position (0 to MARKER_BUCKETS - 1) → its comments, most-liked first.
 const markerBuckets = new Map();
@@ -123,8 +127,32 @@ function setOverlayComments(comments) {
   rebuildEntries();
 }
 
+// Only http(s) links are shown (the server checks this too).
+function safeUrl(text) {
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+// Passing [] clears them.
+function setOverlayNotes(notes) {
+  noteEntries = notes
+    .filter((note) => typeof note.text === "string" && Number.isFinite(note.start) && note.duration > 0)
+    .map((note) => ({
+      ...note,
+      sources: (note.sources ?? []).map((s) => ({ title: s.title, url: safeUrl(s.url) })).filter((s) => s.title && s.url),
+    }));
+  renderMarkers();
+  renderOverlay(getVideo()?.currentTime ?? 0);
+}
+
 // ---------- Overlay ----------
 
+// The overlay holds a status line, then notes, then comments. Both lists use display: contents, so their items
+// are laid out (and stacked toward the top or bottom edge) as if they were the overlay's own children.
 function getOverlay() {
   const player = getPlayer();
   if (!player) return null;
@@ -137,7 +165,11 @@ function getOverlay() {
     const status = document.createElement("div");
     status.className = "ytc-status";
     status.hidden = true;
-    overlay.append(status);
+    const notes = document.createElement("div");
+    notes.className = "ytc-note-list";
+    const comments = document.createElement("div");
+    comments.className = "ytc-comment-list";
+    overlay.append(status, notes, comments);
     player.appendChild(overlay);
     applySettings();
   }
@@ -153,7 +185,9 @@ function applySettings() {
     overlay.dataset.horizontal = horizontal;
     overlay.style.left = custom ? `${settings.customX * 100}%` : "";
     overlay.style.top = custom ? `${settings.customY * 100}%` : "";
-    overlay.hidden = !settings.overlayEnabled;
+    overlay.hidden = !settings.overlayEnabled && !settings.notesEnabled;
+    // The status line is about comments, so it goes when they're hidden.
+    overlay.classList.toggle("ytc-comments-off", !settings.overlayEnabled);
     overlay.style.setProperty("--ytc-font-size", `${settings.fontSize}px`);
     overlay.style.setProperty("--ytc-bg-opacity", settings.backgroundOpacity / 100);
   }
@@ -187,14 +221,61 @@ function createOverlayItem(entry) {
   text.textContent = entry.text;
 
   item.append(author, text);
+  makeDraggable(item, () => openComment(entry));
+  return item;
+}
+
+// A note looks different from a comment: its own colour, a "Community note" label, and links to its sources.
+function createNoteItem(note) {
+  const item = document.createElement("div");
+  item.className = "ytc-overlay-note";
+  item.dataset.id = note.id;
+  item.title = "Drag to move";
+
+  const label = document.createElement("div");
+  label.className = "ytc-note-label";
+  label.textContent = "Community note";
+
+  const text = document.createElement("div");
+  text.className = "ytc-overlay-text ytc-note-text";
+  text.textContent = note.text;
+  item.append(label, text);
+
+  if (note.sources.length > 0) {
+    const sources = document.createElement("div");
+    sources.className = "ytc-note-sources";
+    sources.append("Sources: ");
+    note.sources.forEach((source, i) => {
+      if (i > 0) sources.append(" \u00b7 ");
+      const link = document.createElement("a");
+      link.href = source.url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.title = source.url.href;
+      link.textContent = source.title;
+      const host = document.createElement("span");
+      host.className = "ytc-note-source-host";
+      host.textContent = ` (${source.url.hostname.replace(/^www\./, "")})`;
+      link.append(host);
+      // Like opening a comment, opening a source pauses the video.
+      link.addEventListener("click", () => getVideo()?.pause());
+      sources.append(link);
+    });
+    item.append(sources);
+  }
+  makeDraggable(item, () => {});
+  return item;
+}
+
+// Dragging an item moves the whole overlay; a press without movement calls onClick. Links inside work as usual.
+function makeDraggable(item, onClick) {
   // Keep clicks from reaching the player, which would pause or play the video.
   for (const type of ["mousedown", "mouseup", "pointerdown", "pointerup", "click", "dblclick"]) {
     item.addEventListener(type, (event) => event.stopPropagation());
   }
   item.addEventListener("pointerdown", (event) => {
-    if (event.button === 0) startDrag(event, () => openComment(entry));
+    if (event.button === 0 && !event.target.closest("a")) startDrag(event, onClick);
   });
-  return item;
 }
 
 // ---------- Dragging the comments ----------
@@ -265,28 +346,46 @@ function renderOverlay(currentTime) {
   if (!overlay) return;
 
   // During ads, currentTime belongs to the ad rather than the video.
-  const showing = settings.overlayEnabled && !adShowing();
-  const inWindow = (entry) =>
-    currentTime >= entry.timestamp - settings.leadSeconds && currentTime < entry.timestamp + lingerSeconds(entry);
-  const byId = new Map(overlayEntries.map((entry) => [entry.id, entry]));
+  const ad = adShowing();
+  renderList(overlay.querySelector(".ytc-comment-list"), {
+    showing: settings.overlayEnabled && !ad,
+    entries: overlayEntries,
+    inWindow: (entry) =>
+      currentTime >= entry.timestamp - settings.leadSeconds && currentTime < entry.timestamp + lingerSeconds(entry),
+    max: OVERLAY_MAX_VISIBLE,
+    order: (a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0),
+    create: createOverlayItem,
+  });
+  renderList(overlay.querySelector(".ytc-note-list"), {
+    showing: settings.notesEnabled && !ad,
+    entries: noteEntries,
+    inWindow: (note) => currentTime >= note.start && currentTime < note.start + note.duration,
+    max: OVERLAY_MAX_NOTES,
+    order: (a, b) => a.start - b.start,
+    create: createNoteItem,
+  });
+}
 
-  // A comment on screen stays until its time is up, even if a more-liked one comes along, so busy stretches
-  // don't flicker. One under the mouse stays until the mouse leaves.
+// An item on screen stays until its time is up, even if a higher-ranked one comes along, so busy stretches
+// don't flicker. One under the mouse stays until the mouse leaves.
+function renderList(list, { showing, entries, inWindow, max, order, create }) {
+  if (!list) return;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const kept = new Set();
-  for (const item of overlay.querySelectorAll(".ytc-overlay-comment:not(.ytc-leaving)")) {
+  for (const item of list.querySelectorAll(":scope > :not(.ytc-leaving)")) {
     const entry = byId.get(item.dataset.id);
     if (showing && entry && (inWindow(entry) || item.matches(":hover"))) kept.add(entry.id);
     else removeItem(item);
   }
   if (!showing) return;
 
-  const free = OVERLAY_MAX_VISIBLE - kept.size;
+  const free = max - kept.size;
   if (free <= 0) return;
-  overlayEntries
+  entries
     .filter((entry) => !kept.has(entry.id) && inWindow(entry))
-    .sort((a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0))
+    .sort(order)
     .slice(0, free)
-    .forEach((entry) => overlay.appendChild(createOverlayItem(entry)));
+    .forEach((entry) => list.appendChild(create(entry)));
 }
 
 // Shows a short message with the comments, e.g. "Loading comments…". hideAfterMs hides it automatically.
@@ -316,7 +415,21 @@ function renderMarkers() {
   hidePreview();
 
   const duration = videoDuration();
-  if (!settings.overlayEnabled || duration === null || overlayEntries.length === 0) return;
+  if (duration === null) return;
+
+  // Community notes: a coloured band along the stretch each one covers.
+  if (settings.notesEnabled) {
+    for (const note of noteEntries) {
+      if (note.start >= duration) continue;
+      const band = document.createElement("div");
+      band.className = "ytc-note-band";
+      band.style.left = `${(note.start / duration) * 100}%`;
+      band.style.width = `${(Math.min(note.duration, duration - note.start) / duration) * 100}%`;
+      markers.appendChild(band);
+    }
+  }
+
+  if (!settings.overlayEnabled || overlayEntries.length === 0) return;
 
   for (const entry of overlayEntries) {
     const bucket = Math.min(MARKER_BUCKETS - 1, Math.floor((entry.timestamp / duration) * MARKER_BUCKETS));

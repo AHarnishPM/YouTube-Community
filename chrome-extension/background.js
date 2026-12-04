@@ -12,6 +12,7 @@ async function callWorker(videoId, path = "", options = {}) {
 
 const messageHandlers = {
   getVideo: ({ videoId }) => callWorker(videoId),
+  getNotes: ({ videoId }) => callWorker(videoId, "/notes"),
   saveContent: ({ videoId, transcript, chapters }) =>
     callWorker(videoId, "/content", {
       method: "POST",

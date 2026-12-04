@@ -1,6 +1,8 @@
 // User settings, saved in chrome.storage.sync. Shared by the popup and the YouTube content scripts.
 const DEFAULT_SETTINGS = {
   overlayEnabled: true,
+  // Community notes have their own switch, so they can stay on with comments hidden (or the other way round).
+  notesEnabled: true,
   // "top" or "bottom", then "left", "center", or "right"; or "custom" after dragging the comments.
   position: "top-center",
   // With position "custom": the comments' center and top edge, as fractions of the player's width and height.
